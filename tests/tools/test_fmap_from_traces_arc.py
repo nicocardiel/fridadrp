@@ -20,6 +20,8 @@ from fridadrp.core import FRIDA_NAXIS1_IFU
 from fridadrp.core import FRIDA_NSLICES
 from fridadrp.tools.fmap_from_traces_arc import compute_fmap_from_traces_arc
 from fridadrp.tools.fmap_from_traces_arc import compute_reference_points
+from fridadrp.tools.fmap_from_traces_arc import expand_slice_spectra
+from fridadrp.tools.fmap_from_traces_arc import extract_slice_spectra
 from fridadrp.tools.fmap_from_traces_arc import fit_arc_line_polynomials
 from fridadrp.tools.fmap_from_traces_arc import fit_slice_fmap
 from fridadrp.tools.fmap_from_traces_arc import fit_trace_positions
@@ -381,3 +383,58 @@ def test_rectify_slices_flux_conservation():
     list_fmap_fits[0] = _linear_fmap_fit(yoffset=500.0, yscale=0.8)
     rectified_image = rectify_slices(image2d, list_fmap_fits, resampling=2)
     assert np.allclose(rectified_image[:nifu, :], 8.0)
+
+
+def test_extract_slice_spectra():
+    nifu = FRIDA_NAXIS1_IFU.value
+    naxis1 = FRIDA_NAXIS1_HAWAII.value
+    spectrum = np.linspace(1.0, 2.0, naxis1)
+    rectified_image = np.full((nifu * FRIDA_NSLICES, naxis1), np.nan)
+    # Slice index 4: outer rows with a different signal (excluded), central rows
+    # (16 to 47 for nifu = 64) with the spectrum, a defective pixel and a NaN pixel
+    rows_slice = np.full((nifu, naxis1), 1000.0)
+    i1, i2 = nifu // 4, nifu - nifu // 4
+    rows_slice[i1:i2, :] = spectrum
+    rows_slice[i1 + 3, 100] = 1.0e6
+    rows_slice[i1 + 5, 200] = np.nan
+    rectified_image[4 * nifu : 5 * nifu, :] = rows_slice
+    slice_spectra = extract_slice_spectra(rectified_image)
+    assert slice_spectra.shape == (FRIDA_NSLICES, naxis1)
+    assert np.allclose(slice_spectra[4], spectrum)
+    # Slices not rectified: NaN
+    others = np.arange(FRIDA_NSLICES) != 4
+    assert np.all(np.isnan(slice_spectra[others]))
+
+
+@pytest.mark.parametrize(
+    "shape, fraction, match",
+    [
+        ((10, 10), 0.5, "shape"),
+        (None, 0.0, "fraction"),
+        (None, 1.5, "fraction"),
+    ],
+)
+def test_extract_slice_spectra_invalid(shape, fraction, match):
+    if shape is None:
+        shape = (FRIDA_NAXIS1_IFU.value * FRIDA_NSLICES, FRIDA_NAXIS1_HAWAII.value)
+    with pytest.raises(ValueError, match=match):
+        extract_slice_spectra(np.zeros(shape), fraction=fraction)
+
+
+def test_expand_slice_spectra():
+    nifu = FRIDA_NAXIS1_IFU.value
+    naxis1 = FRIDA_NAXIS1_HAWAII.value
+    slice_spectra = np.arange(FRIDA_NSLICES * naxis1, dtype=float).reshape(FRIDA_NSLICES, naxis1)
+    slice_spectra[7] = np.nan
+    image_spectra = expand_slice_spectra(slice_spectra)
+    assert image_spectra.shape == (nifu * FRIDA_NSLICES, naxis1)
+    for islice in [0, 7, FRIDA_NSLICES - 1]:
+        rows = image_spectra[islice * nifu : (islice + 1) * nifu]
+        assert np.array_equal(rows, np.tile(slice_spectra[islice], (nifu, 1)), equal_nan=True)
+    # Round trip with extract_slice_spectra
+    assert np.array_equal(extract_slice_spectra(image_spectra), slice_spectra, equal_nan=True)
+
+
+def test_expand_slice_spectra_invalid_shape():
+    with pytest.raises(ValueError, match="shape"):
+        expand_slice_spectra(np.zeros((FRIDA_NSLICES, 10)))

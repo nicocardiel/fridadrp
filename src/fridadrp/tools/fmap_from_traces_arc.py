@@ -47,6 +47,10 @@ from fridadrp.tools.read_arc_lines import read_arc_lines
 from fridadrp.tools.read_slice_boundary_polynomials import read_slice_boundary_polynomials
 from fridadrp.tools.read_slice_trace_polynomials import read_slice_trace_polynomials
 
+# Fraction of the central rows of each slice of the rectified image employed
+# to compute the median spectrum of the slice
+FRACTION_ROWS_SLICE_SPECTRA = 0.5
+
 
 def plot_arc_lines(ax, list_arc_line_tables, color="red", markersize=2):
     """Overplot the positions of the detected arc lines on the given axes
@@ -697,6 +701,65 @@ def rectify_slices(image2d, list_fmap_fits, resampling=2):
     return rectified_image
 
 
+def extract_slice_spectra(rectified_image, fraction=0.5):
+    """Extract the median spectrum of each slice of the rectified image
+
+    The spectrum of each slice is the median, column by column, of the
+    central rows of the slice in the rectified image, which helps to
+    remove defective pixels. The central rows are the
+    round(fraction * FRIDA_NAXIS1_IFU) rows centred within the
+    FRIDA_NAXIS1_IFU rows of the slice (for FRIDA_NAXIS1_IFU = 64 and
+    fraction = 0.5, the rows 16 to 47 of each slice, 0-based).
+
+    Parameters
+    ----------
+    rectified_image : numpy.ndarray
+        Rectified image, as returned by rectify_slices, with shape
+        (FRIDA_NAXIS1_IFU * FRIDA_NSLICES, FRIDA_NAXIS1_HAWAII).
+    fraction : float, optional
+        Fraction of the rows of each slice employed (default: 0.5).
+
+    Returns
+    -------
+    slice_spectra : numpy.ndarray
+        Spectra of the slices, with shape (FRIDA_NSLICES,
+        FRIDA_NAXIS1_HAWAII); row islice corresponds to the slice index
+        islice (slice number islice + 1). NaN values in the rectified
+        image are ignored; the columns with only NaN values (e.g. all the
+        columns of the slices not rectified) are NaN.
+
+    Raises
+    ------
+    ValueError
+        If the shape of rectified_image is not the expected one, or if
+        fraction is not in the interval (0, 1].
+    """
+    nifu = FRIDA_NAXIS1_IFU.value
+    naxis1 = FRIDA_NAXIS1_HAWAII.value
+    rectified_image = np.asarray(rectified_image, dtype=float)
+    if rectified_image.shape != (nifu * FRIDA_NSLICES, naxis1):
+        raise ValueError(
+            f"Unexpected shape of rectified_image: {rectified_image.shape}. "
+            f"Expected value is {(nifu * FRIDA_NSLICES, naxis1)}."
+        )
+    if not 0 < fraction <= 1:
+        raise ValueError(f"{fraction=} must be in the interval (0, 1]")
+
+    # Central rows of each slice (0-based, relative to the first row of the slice)
+    nrows = max(1, int(round(fraction * nifu)))
+    i1 = (nifu - nrows) // 2
+    i2 = i1 + nrows
+    # Array with shape (FRIDA_NSLICES, nrows, naxis1) with the central rows of each slice
+    central_rows = rectified_image.reshape(FRIDA_NSLICES, nifu, naxis1)[:, i1:i2, :]
+    slice_spectra = np.full((FRIDA_NSLICES, naxis1), np.nan)
+    # Columns with at least one finite value (np.nanmedian warns about all-NaN columns)
+    valid = np.any(np.isfinite(central_rows), axis=1)
+    for islice in range(FRIDA_NSLICES):
+        if np.any(valid[islice]):
+            slice_spectra[islice, valid[islice]] = np.nanmedian(central_rows[islice][:, valid[islice]], axis=0)
+    return slice_spectra
+
+
 def compute_fmap_from_traces_arc(
     arc_image,
     arc_lines,
@@ -779,6 +842,11 @@ def compute_fmap_from_traces_arc(
         Rectified arc image, with shape (FRIDA_NAXIS1_IFU * FRIDA_NSLICES,
         FRIDA_NAXIS1_HAWAII), with the slices in the order of the slice
         number. The rows of the slices not rectified are NaN.
+    slice_spectra : numpy.ndarray
+        Median spectrum of the central rows (fraction
+        FRACTION_ROWS_SLICE_SPECTRA) of each slice in the rectified image,
+        with shape (FRIDA_NSLICES, FRIDA_NAXIS1_HAWAII) (see
+        extract_slice_spectra).
 
     Raises
     ------
@@ -936,6 +1004,9 @@ def compute_fmap_from_traces_arc(
         f"{rectified_image.shape[0]} rows and {rectified_image.shape[1]} columns"
     )
 
+    # Median spectrum of the central rows of each slice
+    slice_spectra = extract_slice_spectra(rectified_image, fraction=FRACTION_ROWS_SLICE_SPECTRA)
+
     # Plot the arc image and overplot the slice boundaries
     title = f"Image: {Path(arc_image).name}"
     title += f"\nSlice trace polynomials: {Path(traces_file).name}"
@@ -1018,7 +1089,79 @@ def compute_fmap_from_traces_arc(
                 )
         interactive_image_display(fig, ax, rectified_image, vmin_rect, vmax_rect)
 
-    return rectified_image
+        # Display the median spectra of the slices (after closing the previous window):
+        # one row per slice, in the order of the slice number
+        title = f"Median spectra of the slices: {Path(arc_image).name}"
+        title += (
+            f"\n(central {100 * FRACTION_ROWS_SLICE_SPECTRA:.0f}% of the rows of each slice in the rectified image)"
+        )
+        vmin_spec, vmax_spec = ZScaleInterval().get_limits(slice_spectra[np.isfinite(slice_spectra)])
+        fig, ax = plt.subplots(figsize=(10, 8))
+        tea.imshow(
+            fig,
+            ax,
+            slice_spectra,
+            vmin=vmin_spec,
+            vmax=vmax_spec,
+            aspect="auto",
+            title=title,
+        )
+        ax.set_xlim(xlim)  # same horizontal axis (0-based) as the detector image
+        ax.set_ylim(-0.5, FRIDA_NSLICES - 0.5)
+        ax.set_ylabel("Slice index (0-based)")
+        if show_sliceid:
+            # Same labels as in plot_fitted_boundary_polynomials, at the centre of each row
+            for islice in range(FRIDA_NSLICES):
+                ax.text(
+                    (xlim[0] + xlim[1]) / 2,
+                    islice,
+                    f"id#{sliceid_from_sliceindex(islice)}",
+                    color="white",
+                    fontsize=10,
+                    ha="center",
+                    va="center",
+                    fontweight="bold",
+                    alpha=1.0,
+                    bbox=dict(facecolor="black", alpha=0.3, edgecolor="black", boxstyle="round,pad=0.5"),
+                )
+        interactive_image_display(fig, ax, slice_spectra, vmin_spec, vmax_spec)
+
+    return rectified_image, slice_spectra
+
+
+def expand_slice_spectra(slice_spectra):
+    """Build an image with the layout of the rectified image from the slice spectra
+
+    Each slice spectrum is repeated in the FRIDA_NAXIS1_IFU rows of its
+    slice, so that the result can be compared pixel by pixel with the
+    rectified image.
+
+    Parameters
+    ----------
+    slice_spectra : numpy.ndarray
+        Spectra of the slices, as returned by extract_slice_spectra, with
+        shape (FRIDA_NSLICES, FRIDA_NAXIS1_HAWAII).
+
+    Returns
+    -------
+    image_spectra : numpy.ndarray
+        Image with shape (FRIDA_NAXIS1_IFU * FRIDA_NSLICES,
+        FRIDA_NAXIS1_HAWAII), where the rows islice * FRIDA_NAXIS1_IFU to
+        (islice + 1) * FRIDA_NAXIS1_IFU - 1 (0-based) contain the spectrum
+        of the slice index islice.
+
+    Raises
+    ------
+    ValueError
+        If the shape of slice_spectra is not the expected one.
+    """
+    slice_spectra = np.asarray(slice_spectra, dtype=float)
+    expected_shape = (FRIDA_NSLICES, FRIDA_NAXIS1_HAWAII.value)
+    if slice_spectra.shape != expected_shape:
+        raise ValueError(
+            f"Unexpected shape of slice_spectra: {slice_spectra.shape}. Expected value is {expected_shape}."
+        )
+    return np.repeat(slice_spectra, FRIDA_NAXIS1_IFU.value, axis=0)
 
 
 def main(args=None):
@@ -1130,7 +1273,7 @@ def main(args=None):
 
     # Compute the mapping from slice traces and an arc image
     logger.info("Computing mapping from slice traces and arc image...")
-    rectified_image = compute_fmap_from_traces_arc(
+    rectified_image, slice_spectra = compute_fmap_from_traces_arc(
         arc_image=args.arc_image,
         arc_lines=args.arc_lines,
         traces_file=args.traces,
@@ -1164,8 +1307,15 @@ def main(args=None):
         hdr["COMMENT"] = "Slices stacked along NAXIS2 in the order of the slice number:"
         hdr["COMMENT"] = "slice number n occupies the rows (n-1)*NIFU+1 to n*NIFU (1-based)."
         hdr["COMMENT"] = "The rows of the slices not rectified are NaN."
-        hdu.writeto(args.output_rectified, overwrite=True)
-        logger.info(f"Rectified arc image saved to FITS file: {args.output_rectified}")
+        # Extension with the median spectrum of each slice repeated in all its rows
+        hdu_spectra = fits.ImageHDU(expand_slice_spectra(slice_spectra).astype(np.float32), name="MEDSPEC")
+        hdr_spectra = hdu_spectra.header
+        hdr_spectra["FRACROWS"] = (FRACTION_ROWS_SLICE_SPECTRA, "Fraction of central rows employed")
+        hdr_spectra["NIFU"] = (FRIDA_NAXIS1_IFU.value, "Number of rows per slice")
+        hdr_spectra["COMMENT"] = "Median spectrum of the central rows of each slice of the"
+        hdr_spectra["COMMENT"] = "rectified image (primary HDU), repeated in all the rows of the slice."
+        fits.HDUList([hdu, hdu_spectra]).writeto(args.output_rectified, overwrite=True)
+        logger.info(f"Rectified arc image and median slice spectra saved to FITS file: {args.output_rectified}")
 
     # Display goodbye message and save console if recording is enabled
     myscript.goodbye_message_and_save_console()
