@@ -22,9 +22,16 @@ from rich_argparse import RichHelpFormatter
 import teareduce as tea
 
 from numina.array.display.polfit_residuals import polfit_residuals
+from numina.array.distortion import NMAX_ORDER
+from numina.array.distortion import compute_distortion
+from numina.array.distortion import fmap
+from numina.array.distortion import ncoef_fmap
 from numina.tools.initialize_script_with_args import NuminaScriptDefinition
 
 from fridadrp.core import FRIDA_NAXIS1_HAWAII
+from fridadrp.core import FRIDA_NAXIS1_HAWAII_FIRST_USEFUL_PIXEL
+from fridadrp.core import FRIDA_NAXIS1_HAWAII_LAST_USEFUL_PIXEL
+from fridadrp.core import FRIDA_NAXIS1_IFU
 from fridadrp.core import FRIDA_NAXIS2_HAWAII
 from fridadrp.core import FRIDA_NSLICES
 from fridadrp.core import sliceid_from_sliceindex
@@ -331,6 +338,313 @@ def plot_reference_points(ax, list_reference_tables, color="C1", marker="o", mar
     return line
 
 
+def fit_trace_positions(list_poly_left, list_poly_right, list_poly_traces_all_slices, trace_positions, xstep=8):
+    """Fit the average relative position of the traces within the slices
+
+    The position of each trace is measured as a fraction of the local
+    slice width, f_k(x) = (T_k(x) - L(x)) / (R(x) - L(x)), where L, R and
+    T_k are the left boundary, right boundary and trace polynomials
+    (y = Q(x), 0-based array indices along NAXIS1 and NAXIS2). These
+    fractions are modelled as f_k = alpha + delta * n_k, where n_k is the
+    position of trace k in units of the trace spacing, alpha is the gap
+    between the left boundary and the trace with n_k = 0, and delta is
+    the trace spacing (both as fractions of the slice width). The
+    parameters are fitted by linear least squares, evaluating the
+    polynomials on a regular grid of columns within the useful region
+    along NAXIS1, simultaneously for all the slices with both boundaries.
+
+    Parameters
+    ----------
+    list_poly_left : list of numpy.polynomial.Polynomial or None
+        Left (lower) boundary polynomial of each slice.
+    list_poly_right : list of numpy.polynomial.Polynomial or None
+        Right (upper) boundary polynomial of each slice.
+    list_poly_traces_all_slices : list of list of numpy.polynomial.Polynomial
+        Trace polynomials of each slice, in the order of the traces file.
+    trace_positions : list of float
+        Position n_k of each trace in units of the trace spacing.
+    xstep : int, optional
+        Step (pixels) of the grid of columns.
+
+    Returns
+    -------
+    trace_fit : dict
+        Dictionary with the keys: 'alpha', 'delta' and 'beta' (gap between
+        the last trace and the right boundary, 1 - alpha - delta * max(n_k)),
+        all as fractions of the slice width; 'nslices' (number of slices
+        employed); 'alpha_slices' and 'delta_slices' (arrays with the values
+        fitted to each slice separately, NaN for the slices not employed);
+        'mean_residual_traces' (mean residual of each trace in the global
+        fit) and 'rms' (rms of the residuals of the global fit).
+
+    Raises
+    ------
+    ValueError
+        If the number of traces of a slice is different from the number
+        of trace positions, or if no slice has both boundaries.
+    """
+    logger = logging.getLogger(__name__)
+
+    trace_positions = np.asarray(trace_positions, dtype=float)
+    ntraces = len(trace_positions)
+    # Columns within the useful region along NAXIS1 (0-based array indices)
+    xcols = np.arange(
+        FRIDA_NAXIS1_HAWAII_FIRST_USEFUL_PIXEL.value - 1,
+        FRIDA_NAXIS1_HAWAII_LAST_USEFUL_PIXEL.value,
+        xstep,
+        dtype=float,
+    )
+    # Design matrix for a single column: f_k = alpha + delta * n_k
+    design_matrix = np.column_stack([np.ones(ntraces), trace_positions])
+
+    list_fractions = []  # one array (ntraces, ncolumns) per slice employed
+    alpha_slices = np.full(FRIDA_NSLICES, np.nan)
+    delta_slices = np.full(FRIDA_NSLICES, np.nan)
+    for islice in range(FRIDA_NSLICES):
+        list_poly_traces = list_poly_traces_all_slices[islice]
+        if len(list_poly_traces) != ntraces:
+            raise ValueError(
+                f"Slice #{islice + 1} has {len(list_poly_traces)} traces, but {ntraces} trace positions "
+                f"were given: {list(trace_positions)}"
+            )
+        poly_left, poly_right = list_poly_left[islice], list_poly_right[islice]
+        if poly_left is None or poly_right is None:
+            logger.debug(f"Slice #{islice + 1} has no boundary polynomials. Skipping it in fit_trace_positions.")
+            continue
+        yleft = poly_left(xcols)
+        width = poly_right(xcols) - yleft
+        fractions = np.array([(poly(xcols) - yleft) / width for poly in list_poly_traces])
+        list_fractions.append(fractions)
+        coef_slice = np.linalg.lstsq(np.repeat(design_matrix, xcols.size, axis=0), fractions.ravel(), rcond=None)[0]
+        alpha_slices[islice], delta_slices[islice] = coef_slice
+
+    nslices = len(list_fractions)
+    if nslices == 0:
+        raise ValueError("No slice with both boundary polynomials to fit the trace positions")
+    fractions_all = np.concatenate(list_fractions, axis=1)  # (ntraces, nslices * ncolumns)
+    alpha, delta = np.linalg.lstsq(
+        np.repeat(design_matrix, fractions_all.shape[1], axis=0), fractions_all.ravel(), rcond=None
+    )[0]
+    residuals = fractions_all - (alpha + delta * trace_positions)[:, np.newaxis]
+
+    return dict(
+        alpha=float(alpha),
+        delta=float(delta),
+        beta=float(1.0 - alpha - delta * np.max(trace_positions)),
+        nslices=nslices,
+        alpha_slices=alpha_slices,
+        delta_slices=delta_slices,
+        mean_residual_traces=np.mean(residuals, axis=1),
+        rms=float(np.sqrt(np.mean(residuals**2))),
+    )
+
+
+def rectified_y_of_curves(alpha, delta, trace_positions):
+    """Rectified vertical coordinate of the slice boundaries and traces
+
+    Each slice is rectified to exactly FRIDA_NAXIS1_IFU pixels along the
+    vertical direction, using 0-based array indices: the left boundary
+    corresponds to the lower edge of the first pixel (-0.5) and the
+    right boundary to the upper edge of the last pixel
+    (FRIDA_NAXIS1_IFU - 0.5).
+
+    Parameters
+    ----------
+    alpha : float
+        Gap between the left boundary and the trace with n_k = 0, as a
+        fraction of the slice width (see fit_trace_positions).
+    delta : float
+        Trace spacing, as a fraction of the slice width.
+    trace_positions : list of float
+        Position n_k of each trace in units of the trace spacing.
+
+    Returns
+    -------
+    y_rect_curves : numpy.ndarray
+        Rectified vertical coordinate (0-based array index) of each curve,
+        indexed by the curve_index of compute_reference_points (0 = left
+        boundary, 1 to N = traces, N + 1 = right boundary).
+    """
+    nifu = FRIDA_NAXIS1_IFU.value
+    fractions = np.concatenate([[0.0], alpha + delta * np.asarray(trace_positions, dtype=float), [1.0]])
+    return -0.5 + nifu * fractions
+
+
+def rectified_x_of_arc_lines(list_arc_line_fits, poly_left, poly_right):
+    """Rectified horizontal coordinate of the arc lines of a slice
+
+    Each arc line is assigned the position along NAXIS1 (0-based array
+    index) of its intersection with the slice midline
+    y = (L(x) + R(x)) / 2, computed with compute_reference_points.
+
+    Parameters
+    ----------
+    list_arc_line_fits : list of dict
+        Fitted arc lines of the slice, as returned by fit_arc_line_polynomials.
+    poly_left : numpy.polynomial.Polynomial
+        Left (lower) boundary polynomial of the slice.
+    poly_right : numpy.polynomial.Polynomial
+        Right (upper) boundary polynomial of the slice.
+
+    Returns
+    -------
+    x_rect_arc_lines : dict
+        Rectified horizontal coordinate of each arc line, with the
+        feature_id as key (NaN if the intersection did not converge).
+    """
+    poly_midline = 0.5 * (poly_left + poly_right)
+    table = compute_reference_points(list_arc_line_fits, None, None, [poly_midline])
+    return {int(fid): float(x) for fid, x in zip(table["feature_id"], np.asarray(table["x"], dtype=float))}
+
+
+def fit_slice_fmap(reference_points, x_rect_arc_lines, y_rect_curves, order_fmap):
+    """Fit the 2D polynomial transformation of a slice
+
+    The transformation, computed with numina.array.distortion.compute_distortion,
+    gives the position in the detector (x_orig, y_orig) as a function of
+    the position in the rectified slice (x_rect, y_rect), all of them
+    0-based array indices. The reference points are the converged
+    intersections of the arc lines with the boundaries and traces: each
+    arc line is mapped to a constant x_rect and each curve to a constant
+    y_rect.
+
+    Parameters
+    ----------
+    reference_points : astropy.table.Table
+        Reference points of the slice, as returned by compute_reference_points.
+    x_rect_arc_lines : dict
+        Rectified horizontal coordinate of each arc line (feature_id as
+        key), as returned by rectified_x_of_arc_lines.
+    y_rect_curves : numpy.ndarray
+        Rectified vertical coordinate of each curve (indexed by
+        curve_index), as returned by rectified_y_of_curves.
+    order_fmap : int
+        Order of the 2D polynomial transformation.
+
+    Returns
+    -------
+    fmap_fit : dict or None
+        Dictionary with the keys: 'order', 'aij', 'bij' (coefficients of
+        the transformation, see numina.array.distortion.fmap), 'npoints'
+        (number of fitted points), 'rms_x' and 'rms_y' (rms of the residuals,
+        in pixels), 'x_rect' (rectified horizontal coordinate of each fitted
+        arc line), 'y_rect' (rectified vertical coordinate of each curve
+        with fitted points), and the arrays 'x_orig', 'y_orig', 'x_rect_points'
+        and 'y_rect_points' with the fitted points. None if there are not
+        enough points or arc lines to fit the transformation.
+    """
+    logger = logging.getLogger(__name__)
+
+    feature_id = np.asarray(reference_points["feature_id"], dtype=int)
+    curve_index = np.asarray(reference_points["curve_index"], dtype=int)
+    x_rect = np.array([x_rect_arc_lines.get(int(fid), np.nan) for fid in feature_id], dtype=float)
+    mask = np.asarray(reference_points["converged"], dtype=bool) & np.isfinite(x_rect)
+    npoints = int(np.sum(mask))
+    nlines = len(np.unique(feature_id[mask]))
+    ncurves = len(np.unique(curve_index[mask]))
+    # The system is singular with fewer distinct values than order + 1 in any direction
+    if npoints < ncoef_fmap(order_fmap) or nlines < order_fmap + 1 or ncurves < order_fmap + 1:
+        logger.debug(
+            f"Not enough points ({npoints}), arc lines ({nlines}) or curves ({ncurves}) "
+            f"to fit a 2D polynomial of order {order_fmap}"
+        )
+        return None
+
+    x_orig = np.asarray(reference_points["x"], dtype=float)[mask]
+    y_orig = np.asarray(reference_points["y"], dtype=float)[mask]
+    x_rect_points = x_rect[mask]
+    y_rect_points = np.asarray(y_rect_curves, dtype=float)[curve_index[mask]]
+    aij, bij = compute_distortion(
+        x_orig=x_orig,
+        y_orig=y_orig,
+        x_rect=x_rect_points,
+        y_rect=y_rect_points,
+        order=order_fmap,
+        debugplot=0,
+    )
+    x_pred, y_pred = fmap(order_fmap, aij, bij, x_rect_points, y_rect_points)
+
+    fitted_lines = np.unique(feature_id[mask])
+    fitted_curves = np.unique(curve_index[mask])
+    return dict(
+        order=order_fmap,
+        aij=aij,
+        bij=bij,
+        npoints=npoints,
+        rms_x=float(np.sqrt(np.mean((x_pred - x_orig) ** 2))),
+        rms_y=float(np.sqrt(np.mean((y_pred - y_orig) ** 2))),
+        x_rect=np.array([x_rect_arc_lines[int(fid)] for fid in fitted_lines]),
+        y_rect=np.asarray(y_rect_curves, dtype=float)[fitted_curves],
+        x_orig=x_orig,
+        y_orig=y_orig,
+        x_rect_points=x_rect_points,
+        y_rect_points=y_rect_points,
+    )
+
+
+def plot_fmap_prediction(ax, list_fmap_fits, color="magenta", marker="x", markersize=6, linewidth=1):
+    """Overplot the prediction of the 2D polynomial transformation of each slice
+
+    The predicted positions of the reference points are plotted with
+    markers, and the predicted arc lines (x_rect = constant, along the
+    full height of the rectified slice) and boundaries and traces
+    (y_rect = constant, along the full width of the detector) with dashed
+    lines. The axes must use 0-based array indices.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        The axes on which to plot the prediction.
+    list_fmap_fits : list of dict or None
+        2D polynomial transformation of each slice, as returned by
+        fit_slice_fmap. None elements are ignored.
+    color : str, optional
+        Color of the markers and lines.
+    marker : str, optional
+        Marker style of the predicted reference points.
+    markersize : float, optional
+        Size of the markers.
+    linewidth : float, optional
+        Width of the lines.
+
+    Returns
+    -------
+    list_lines : list of matplotlib.lines.Line2D
+        The created lines: first the predicted reference points of all the
+        slices (a single line), then the dashed lines. Empty if there is
+        nothing to plot.
+    """
+    list_fits = [fmap_fit for fmap_fit in list_fmap_fits if fmap_fit is not None]
+    if len(list_fits) == 0:
+        return []
+
+    list_lines = []
+    # Predicted reference points of all the slices in a single Line2D
+    xy_pred = [
+        fmap(fmap_fit["order"], fmap_fit["aij"], fmap_fit["bij"], fmap_fit["x_rect_points"], fmap_fit["y_rect_points"])
+        for fmap_fit in list_fits
+    ]
+    x_pred = np.concatenate([xy[0] for xy in xy_pred])
+    y_pred = np.concatenate([xy[1] for xy in xy_pred])
+    (line,) = ax.plot(x_pred, y_pred, color=color, marker=marker, markersize=markersize, linestyle="none")
+    list_lines.append(line)
+
+    # Predicted grid (0-based array indices in the rectified slice)
+    y_rect_full = np.linspace(-0.5, FRIDA_NAXIS1_IFU.value - 0.5, 50)
+    x_rect_full = np.linspace(-0.5, FRIDA_NAXIS1_HAWAII.value - 0.5, 200)
+    for fmap_fit in list_fits:
+        order, aij, bij = fmap_fit["order"], fmap_fit["aij"], fmap_fit["bij"]
+        for x_rect in fmap_fit["x_rect"]:
+            xdum, ydum = fmap(order, aij, bij, np.full_like(y_rect_full, x_rect), y_rect_full)
+            (line,) = ax.plot(xdum, ydum, color=color, linestyle="--", linewidth=linewidth)
+            list_lines.append(line)
+        for y_rect in fmap_fit["y_rect"]:
+            xdum, ydum = fmap(order, aij, bij, x_rect_full, np.full_like(x_rect_full, y_rect))
+            (line,) = ax.plot(xdum, ydum, color=color, linestyle="--", linewidth=linewidth)
+            list_lines.append(line)
+    return list_lines
+
+
 def compute_fmap_from_traces_arc(
     arc_image,
     arc_lines,
@@ -341,10 +655,24 @@ def compute_fmap_from_traces_arc(
     ylim=None,
     vlim=None,
     deg=2,
+    order_fmap=3,
+    trace_positions=[0, 1, 2, 3, 4, 6],
     slicenum_list=[0],
     sliceid_list=[0],
 ):
     """Compute the mapping from slice traces and an arc image.
+
+    For each selected slice, a 2D polynomial transformation (computed
+    with numina.array.distortion.compute_distortion) maps the rectified
+    slice, with FRIDA_NAXIS1_HAWAII pixels along the horizontal direction
+    and FRIDA_NAXIS1_IFU pixels along the vertical direction, to the
+    detector. The reference points are the intersections of the arc lines
+    with the slice boundaries and traces: each arc line is mapped to a
+    vertical line in the rectified slice (located at the position of its
+    intersection with the slice midline), and each boundary and trace to
+    a horizontal line (the boundaries at the edges of the rectified slice,
+    and the traces at their average relative position within the slices,
+    see fit_trace_positions).
 
     Parameters
     ----------
@@ -372,6 +700,14 @@ def compute_fmap_from_traces_arc(
         Degree of the polynomial fitted to each arc line (default: 2).
         The polynomial gives the position along NAXIS1 as a function of
         the position along NAXIS2 (0-based array indices).
+    order_fmap : int, optional
+        Order of the 2D polynomial transformation of each slice
+        (default: 3; from 1 to numina.array.distortion.NMAX_ORDER).
+    trace_positions : list of float, optional
+        Position of each trace within the slice in units of the trace
+        spacing, in strictly increasing order (default: [0, 1, 2, 3, 4, 6],
+        i.e. equidistant traces except the last one, at twice the spacing).
+        Its length must be the number of traces per slice.
     slicenum_list : list of int, optional
         List of slice numbers to process (1-based). If [0], all slices
         will be processed. This parameter is mutually exclusive with `sliceid_list`.
@@ -384,7 +720,9 @@ def compute_fmap_from_traces_arc(
     ValueError
         If xlim, ylim or vlim are not None and do not contain two finite
         and different numbers, if vlim[0] >= vlim[1], if deg is negative,
-        or if slicenum_list and sliceid_list are not valid.
+        if order_fmap is out of range, if trace_positions is not strictly
+        increasing or does not match the number of traces per slice, or
+        if slicenum_list and sliceid_list are not valid.
     """
     logger = logging.getLogger(__name__)
 
@@ -394,6 +732,11 @@ def compute_fmap_from_traces_arc(
     check_plot_limits(vlim, "vlim", require_increasing=True)
     if deg < 0:
         raise ValueError(f"{deg=} must be non-negative")
+    if order_fmap < 1 or order_fmap > NMAX_ORDER:
+        raise ValueError(f"{order_fmap=} must be in the range [1, {NMAX_ORDER}]")
+    trace_positions = np.asarray(trace_positions, dtype=float)
+    if trace_positions.ndim != 1 or trace_positions.size < 2 or np.any(np.diff(trace_positions) <= 0):
+        raise ValueError(f"trace_positions={list(trace_positions)} must contain at least two increasing values")
     slicenum_to_process = slicenum_list_from_slice_lists(slicenum_list, sliceid_list)
 
     # Read the arc image
@@ -424,6 +767,24 @@ def compute_fmap_from_traces_arc(
         if list_poly_right[islice] is not None:
             list_poly_right[islice] += poly_voffset
 
+    # Average relative position of the traces within the slices, and rectified vertical
+    # coordinate (0-based array index) of the boundaries and traces in every slice
+    trace_fit = fit_trace_positions(list_poly_left, list_poly_right, list_poly_traces_all_slices, trace_positions)
+    nifu = FRIDA_NAXIS1_IFU.value
+    logger.info(
+        f"Relative trace positions fitted in {trace_fit['nslices']} slices (fractions of the slice width; "
+        f"rectified pixels with {nifu} pixels per slice):\n"
+        f"  alpha (left boundary -> first trace): {trace_fit['alpha']:.5f} ({nifu * trace_fit['alpha']:.3f} pix)\n"
+        f"  delta (trace spacing):                {trace_fit['delta']:.5f} ({nifu * trace_fit['delta']:.3f} pix)\n"
+        f"  beta  (last trace -> right boundary): {trace_fit['beta']:.5f} ({nifu * trace_fit['beta']:.3f} pix)\n"
+        f"  rms of the residuals: {trace_fit['rms']:.5f} ({nifu * trace_fit['rms']:.3f} pix)\n"
+        f"  mean residual of each trace (pix): {np.round(nifu * trace_fit['mean_residual_traces'], 3)}\n"
+        f"  std of the per-slice alpha, delta (pix): {nifu * np.nanstd(trace_fit['alpha_slices']):.3f}, "
+        f"{nifu * np.nanstd(trace_fit['delta_slices']):.3f}"
+    )
+    y_rect_curves = rectified_y_of_curves(trace_fit["alpha"], trace_fit["delta"], trace_positions)
+    logger.debug(f"Rectified vertical coordinate of the boundaries and traces: {y_rect_curves}")
+
     # Read the arc line detections (0-based array indices). The voffset is not applied
     # to them: they are positions measured in the arc image, while voffset corrects
     # the boundary and trace polynomials.
@@ -442,6 +803,7 @@ def compute_fmap_from_traces_arc(
     # (intersections of the arc lines with the slice boundaries and traces)
     list_arc_line_fits_all_slices = [None] * FRIDA_NSLICES
     list_reference_points_all_slices = [None] * FRIDA_NSLICES
+    list_fmap_all_slices = [None] * FRIDA_NSLICES
     for islice in range(FRIDA_NSLICES):
         slicenum = islice + 1
         sliceid = sliceid_from_sliceindex(islice)
@@ -477,9 +839,26 @@ def compute_fmap_from_traces_arc(
                 f"Slice #{slicenum:2d} (Slice ID: {sliceid:2d}): {np.sum(~converged)} reference points "
                 "did not converge"
             )
-
-    # Compute the mapping from slice traces and arc image
-    # (Implementation of the mapping computation goes here)
+        # 2D polynomial transformation from the rectified slice to the detector
+        if list_poly_left[islice] is None or list_poly_right[islice] is None:
+            logger.warning(
+                f"Slice #{slicenum:2d} (Slice ID: {sliceid:2d}) has no boundary polynomials. "
+                "Skipping the 2D polynomial fit."
+            )
+            continue
+        x_rect_arc_lines = rectified_x_of_arc_lines(list_arc_line_fits, list_poly_left[islice], list_poly_right[islice])
+        fmap_fit = fit_slice_fmap(reference_points, x_rect_arc_lines, y_rect_curves, order_fmap)
+        list_fmap_all_slices[islice] = fmap_fit
+        if fmap_fit is None:
+            logger.warning(
+                f"Slice #{slicenum:2d} (Slice ID: {sliceid:2d}): not enough reference points to fit a "
+                f"2D polynomial of order {order_fmap}"
+            )
+        else:
+            logger.info(
+                f"Slice #{slicenum:2d} (Slice ID: {sliceid:2d}): 2D polynomial of order {order_fmap} fitted to "
+                f"{fmap_fit['npoints']} points (rms x: {fmap_fit['rms_x']:.3f} pix, rms y: {fmap_fit['rms_y']:.3f} pix)"
+            )
 
     # Plot the arc image and overplot the slice boundaries
     title = f"Image: {Path(arc_image).name}"
@@ -519,6 +898,7 @@ def compute_fmap_from_traces_arc(
         if list_arc_line_fits is not None:
             plot_arc_line_polynomials(ax, list_arc_line_fits)
     plot_reference_points(ax, list_reference_points_all_slices)
+    plot_fmap_prediction(ax, list_fmap_all_slices)
 
     interactive_image_display(fig, ax, arc_data, vmin, vmax)
 
@@ -550,6 +930,20 @@ def main(args=None):
         help="Degree of the polynomial fitted to each arc line (default: 2)",
         type=int,
         default=2,
+    )
+    parser.add_argument(
+        "--order-fmap",
+        help="Order of the 2D polynomial transformation of each slice (default: 3)",
+        type=int,
+        default=3,
+        choices=list(range(1, NMAX_ORDER + 1)),
+    )
+    parser.add_argument(
+        "--trace-positions",
+        help="Position of each trace within the slice in units of the trace spacing " "(default: 0 1 2 3 4 6)",
+        type=float,
+        nargs="+",
+        default=[0, 1, 2, 3, 4, 6],
     )
     parser.add_argument(
         "--slicenum-list",
@@ -615,6 +1009,8 @@ def main(args=None):
         ylim=args.ylim,
         vlim=args.vlim,
         deg=args.deg,
+        order_fmap=args.order_fmap,
+        trace_positions=args.trace_positions,
         slicenum_list=args.slicenum_list,
         sliceid_list=args.sliceid_list,
     )

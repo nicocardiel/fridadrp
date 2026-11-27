@@ -15,13 +15,19 @@ import numpy as np
 from numpy.polynomial import Polynomial
 import pytest
 
+from fridadrp.core import FRIDA_NAXIS1_IFU
 from fridadrp.core import FRIDA_NSLICES
 from fridadrp.tools.fmap_from_traces_arc import compute_fmap_from_traces_arc
 from fridadrp.tools.fmap_from_traces_arc import compute_reference_points
 from fridadrp.tools.fmap_from_traces_arc import fit_arc_line_polynomials
+from fridadrp.tools.fmap_from_traces_arc import fit_slice_fmap
+from fridadrp.tools.fmap_from_traces_arc import fit_trace_positions
 from fridadrp.tools.fmap_from_traces_arc import plot_arc_line_polynomials
 from fridadrp.tools.fmap_from_traces_arc import plot_arc_lines
+from fridadrp.tools.fmap_from_traces_arc import plot_fmap_prediction
 from fridadrp.tools.fmap_from_traces_arc import plot_reference_points
+from fridadrp.tools.fmap_from_traces_arc import rectified_x_of_arc_lines
+from fridadrp.tools.fmap_from_traces_arc import rectified_y_of_curves
 
 
 def test_plot_arc_lines():
@@ -103,6 +109,10 @@ def test_plot_arc_line_polynomials():
     [
         ({"deg": -1}, "deg"),
         ({"slicenum_list": [1], "sliceid_list": [1]}, "Cannot specify both"),
+        ({"order_fmap": 0}, "order_fmap"),
+        ({"order_fmap": 8}, "order_fmap"),
+        ({"trace_positions": [0]}, "trace_positions"),
+        ({"trace_positions": [0, 2, 1]}, "trace_positions"),
     ],
 )
 def test_compute_fmap_from_traces_arc_invalid_parameters(kwargs, match):
@@ -209,3 +219,127 @@ def test_plot_reference_points():
     assert np.allclose(line.get_ydata(), table_ok["y"])
     # Nothing to plot
     assert plot_reference_points(Figure().subplots(), [None, table_bad]) is None
+
+
+TRACE_POSITIONS = [0, 1, 2, 3, 4, 6]
+
+
+def _synthetic_slices(alpha, delta, trace_positions=TRACE_POSITIONS):
+    """Tilted boundaries and traces of all the slices with known relative trace positions."""
+    list_poly_left, list_poly_right, list_poly_traces_all_slices = [], [], []
+    for islice in range(FRIDA_NSLICES):
+        poly_left = Polynomial([10.0 + 68.0 * islice, 0.01, 1.0e-6])
+        # slice width varying along NAXIS1 and from slice to slice
+        poly_width = Polynomial([60.0 + 0.1 * islice, -0.002])
+        list_poly_left.append(poly_left)
+        list_poly_right.append(poly_left + poly_width)
+        list_poly_traces_all_slices.append([poly_left + (alpha + delta * n) * poly_width for n in trace_positions])
+    return list_poly_left, list_poly_right, list_poly_traces_all_slices
+
+
+def test_fit_trace_positions():
+    alpha, delta = 0.12, 0.125
+    list_poly_left, list_poly_right, list_poly_traces = _synthetic_slices(alpha, delta)
+    # Slice without boundaries: skipped
+    list_poly_left[3] = None
+    trace_fit = fit_trace_positions(list_poly_left, list_poly_right, list_poly_traces, TRACE_POSITIONS)
+    assert trace_fit["nslices"] == FRIDA_NSLICES - 1
+    assert np.isclose(trace_fit["alpha"], alpha)
+    assert np.isclose(trace_fit["delta"], delta)
+    assert np.isclose(trace_fit["beta"], 1 - alpha - 6 * delta)
+    assert trace_fit["rms"] < 1e-12
+    assert np.allclose(trace_fit["mean_residual_traces"], 0.0, atol=1e-12)
+    assert np.isnan(trace_fit["alpha_slices"][3]) and np.isnan(trace_fit["delta_slices"][3])
+    valid = np.arange(FRIDA_NSLICES) != 3
+    assert np.allclose(trace_fit["alpha_slices"][valid], alpha)
+    assert np.allclose(trace_fit["delta_slices"][valid], delta)
+
+
+def test_fit_trace_positions_wrong_number_of_traces():
+    list_poly_left, list_poly_right, list_poly_traces = _synthetic_slices(0.12, 0.125)
+    with pytest.raises(ValueError, match="trace positions"):
+        fit_trace_positions(list_poly_left, list_poly_right, list_poly_traces, [0, 1, 2, 3, 4])
+
+
+def test_rectified_y_of_curves():
+    alpha, delta = 0.12, 0.125
+    y_rect = rectified_y_of_curves(alpha, delta, TRACE_POSITIONS)
+    nifu = FRIDA_NAXIS1_IFU.value
+    # Boundaries at the outer edges of the rectified slice (0-based array indices)
+    assert y_rect[0] == -0.5 and y_rect[-1] == nifu - 0.5
+    assert np.allclose(y_rect[1:-1], -0.5 + nifu * (alpha + delta * np.array(TRACE_POSITIONS)))
+
+
+def test_rectified_x_of_arc_lines():
+    list_fits = [_arc_line_fit(1, POLY_LINE1, 100.0, 160.0), _arc_line_fit(2, POLY_LINE2, 100.0, 160.0)]
+    x_rect = rectified_x_of_arc_lines(list_fits, Polynomial([98.0]), Polynomial([162.0]))
+    # Horizontal boundaries: the midline is y = 130
+    assert x_rect.keys() == {1, 2}
+    assert np.isclose(x_rect[1], POLY_LINE1(130.0))
+    assert np.isclose(x_rect[2], POLY_LINE2(130.0))
+
+
+# Known 2D transformation of order 2 (coefficients as in numina.array.distortion.fmap)
+AIJ = np.array([50.0, 1.02, 0.3, 1.0e-5, 2.0e-4, -1.0e-3])
+BIJ = np.array([200.0, 0.01, 0.95, 2.0e-6, 1.0e-5, 5.0e-4])
+
+
+def _synthetic_reference_points(nlines=5, y_rect_curves=None):
+    """Reference points generated with the known transformation."""
+    if y_rect_curves is None:
+        y_rect_curves = rectified_y_of_curves(0.12, 0.125, TRACE_POSITIONS)
+    x_rect_arc_lines = {fid: 150.0 + 350.0 * (fid - 1) for fid in range(1, nlines + 1)}
+    feature_id = np.repeat(list(x_rect_arc_lines.keys()), len(y_rect_curves))
+    curve_index = np.tile(np.arange(len(y_rect_curves)), nlines)
+    x_rect = np.array([x_rect_arc_lines[fid] for fid in feature_id])
+    y_rect = y_rect_curves[curve_index]
+    x_orig = AIJ[0] + AIJ[1] * x_rect + AIJ[2] * y_rect + AIJ[3] * x_rect**2 + AIJ[4] * x_rect * y_rect
+    x_orig += AIJ[5] * y_rect**2
+    y_orig = BIJ[0] + BIJ[1] * x_rect + BIJ[2] * y_rect + BIJ[3] * x_rect**2 + BIJ[4] * x_rect * y_rect
+    y_orig += BIJ[5] * y_rect**2
+    table = Table(
+        {
+            "feature_id": feature_id,
+            "curve_index": curve_index,
+            "x": x_orig,
+            "y": y_orig,
+            "converged": np.ones(feature_id.size, dtype=bool),
+        }
+    )
+    return table, x_rect_arc_lines, y_rect_curves
+
+
+def test_fit_slice_fmap():
+    table, x_rect_arc_lines, y_rect_curves = _synthetic_reference_points()
+    # Not converged point and arc line without x_rect: both ignored
+    table["converged"][0] = False
+    x_rect_arc_lines[5] = np.nan
+    fmap_fit = fit_slice_fmap(table, x_rect_arc_lines, y_rect_curves, order_fmap=2)
+    assert fmap_fit["order"] == 2
+    assert fmap_fit["npoints"] == len(table) - 1 - len(y_rect_curves)
+    assert np.allclose(fmap_fit["aij"], AIJ, rtol=1e-6, atol=1e-9)
+    assert np.allclose(fmap_fit["bij"], BIJ, rtol=1e-6, atol=1e-9)
+    assert fmap_fit["rms_x"] < 1e-6 and fmap_fit["rms_y"] < 1e-6
+    assert np.allclose(fmap_fit["x_rect"], [150.0, 500.0, 850.0, 1200.0])
+    assert np.allclose(fmap_fit["y_rect"], y_rect_curves)
+
+
+def test_fit_slice_fmap_not_enough_arc_lines():
+    # Order 3 needs at least 4 arc lines
+    table, x_rect_arc_lines, y_rect_curves = _synthetic_reference_points(nlines=3)
+    assert fit_slice_fmap(table, x_rect_arc_lines, y_rect_curves, order_fmap=3) is None
+
+
+def test_plot_fmap_prediction():
+    table, x_rect_arc_lines, y_rect_curves = _synthetic_reference_points()
+    fmap_fit = fit_slice_fmap(table, x_rect_arc_lines, y_rect_curves, order_fmap=2)
+    ax = Figure().subplots()
+    list_lines = plot_fmap_prediction(ax, [None, fmap_fit])
+    # Predicted points + one dashed line per arc line and per curve
+    assert list(ax.lines) == list_lines
+    assert len(list_lines) == 1 + len(x_rect_arc_lines) + len(y_rect_curves)
+    assert np.allclose(list_lines[0].get_xdata(), table["x"])
+    assert np.allclose(list_lines[0].get_ydata(), table["y"])
+    assert all(line.get_linestyle() == "--" for line in list_lines[1:])
+    # Nothing to plot
+    assert plot_fmap_prediction(Figure().subplots(), [None, None]) == []
