@@ -20,12 +20,14 @@ import numpy as np
 from pathlib import Path
 from rich_argparse import RichHelpFormatter
 import teareduce as tea
+import uuid
 
 from numina.array.display.polfit_residuals import polfit_residuals
 from numina.array.distortion import NMAX_ORDER
 from numina.array.distortion import compute_distortion
 from numina.array.distortion import fmap
 from numina.array.distortion import ncoef_fmap
+from numina.array.distortion import rectify2d
 from numina.tools.initialize_script_with_args import NuminaScriptDefinition
 
 from fridadrp.core import FRIDA_NAXIS1_HAWAII
@@ -645,6 +647,56 @@ def plot_fmap_prediction(ax, list_fmap_fits, color="magenta", marker="x", marker
     return list_lines
 
 
+def rectify_slices(image2d, list_fmap_fits, resampling=2):
+    """Rectify the slices with their 2D polynomial transformations
+
+    Each slice with a fitted transformation is rectified with
+    numina.array.distortion.rectify2d to FRIDA_NAXIS1_IFU rows and
+    FRIDA_NAXIS1_HAWAII columns, and stored in the output image in the
+    order of the slice number (slice index islice occupies the rows
+    islice * FRIDA_NAXIS1_IFU to (islice + 1) * FRIDA_NAXIS1_IFU - 1,
+    0-based). The first row of each slice corresponds to its left (lower)
+    boundary. The transformations use 0-based array indices in both the
+    rectified slice and the detector, which is the convention expected
+    by rectify2d.
+
+    Parameters
+    ----------
+    image2d : numpy.ndarray
+        Detector image to be rectified.
+    list_fmap_fits : list of dict or None
+        2D polynomial transformation of each slice, as returned by
+        fit_slice_fmap. The rows of the slices with None are set to NaN.
+    resampling : int, optional
+        Resampling method of rectify2d: 1 = nearest neighbour, 2 = flux
+        preserving interpolation (default). With resampling 2, NaN pixels
+        in the input image propagate to the rectified pixels whose
+        footprint bounding box includes them.
+
+    Returns
+    -------
+    rectified_image : numpy.ndarray
+        Rectified image, with shape (FRIDA_NAXIS1_IFU * FRIDA_NSLICES,
+        FRIDA_NAXIS1_HAWAII).
+    """
+    nifu = FRIDA_NAXIS1_IFU.value
+    naxis1 = FRIDA_NAXIS1_HAWAII.value
+    rectified_image = np.full((nifu * FRIDA_NSLICES, naxis1), np.nan)
+    image2d = np.asarray(image2d, dtype=float)  # rectify2d requires float64 data
+    for islice, fmap_fit in enumerate(list_fmap_fits):
+        if fmap_fit is None:
+            continue
+        rectified_image[islice * nifu : (islice + 1) * nifu, :] = rectify2d(
+            image2d,
+            fmap_fit["aij"],
+            fmap_fit["bij"],
+            resampling=resampling,
+            naxis1out=naxis1,
+            naxis2out=nifu,
+        )
+    return rectified_image
+
+
 def compute_fmap_from_traces_arc(
     arc_image,
     arc_lines,
@@ -657,6 +709,7 @@ def compute_fmap_from_traces_arc(
     deg=2,
     order_fmap=3,
     trace_positions=[0, 1, 2, 3, 4, 6],
+    resampling=2,
     slicenum_list=[0],
     sliceid_list=[0],
 ):
@@ -672,7 +725,9 @@ def compute_fmap_from_traces_arc(
     intersection with the slice midline), and each boundary and trace to
     a horizontal line (the boundaries at the edges of the rectified slice,
     and the traces at their average relative position within the slices,
-    see fit_trace_positions).
+    see fit_trace_positions). The transformations are then employed to
+    rectify the arc image (see rectify_slices), which is displayed after
+    closing the window with the arc image.
 
     Parameters
     ----------
@@ -708,6 +763,9 @@ def compute_fmap_from_traces_arc(
         spacing, in strictly increasing order (default: [0, 1, 2, 3, 4, 6],
         i.e. equidistant traces except the last one, at twice the spacing).
         Its length must be the number of traces per slice.
+    resampling : int, optional
+        Resampling method employed to rectify the slices: 1 = nearest
+        neighbour, 2 = flux preserving interpolation (default).
     slicenum_list : list of int, optional
         List of slice numbers to process (1-based). If [0], all slices
         will be processed. This parameter is mutually exclusive with `sliceid_list`.
@@ -715,14 +773,22 @@ def compute_fmap_from_traces_arc(
         List of slice IDs to process (1-based). If [0], all slices
         will be processed. This parameter is mutually exclusive with `slicenum_list`.
 
+    Returns
+    -------
+    rectified_image : numpy.ndarray
+        Rectified arc image, with shape (FRIDA_NAXIS1_IFU * FRIDA_NSLICES,
+        FRIDA_NAXIS1_HAWAII), with the slices in the order of the slice
+        number. The rows of the slices not rectified are NaN.
+
     Raises
     ------
     ValueError
         If xlim, ylim or vlim are not None and do not contain two finite
         and different numbers, if vlim[0] >= vlim[1], if deg is negative,
         if order_fmap is out of range, if trace_positions is not strictly
-        increasing or does not match the number of traces per slice, or
-        if slicenum_list and sliceid_list are not valid.
+        increasing or does not match the number of traces per slice, if
+        resampling is not 1 or 2, or if slicenum_list and sliceid_list
+        are not valid.
     """
     logger = logging.getLogger(__name__)
 
@@ -737,6 +803,8 @@ def compute_fmap_from_traces_arc(
     trace_positions = np.asarray(trace_positions, dtype=float)
     if trace_positions.ndim != 1 or trace_positions.size < 2 or np.any(np.diff(trace_positions) <= 0):
         raise ValueError(f"trace_positions={list(trace_positions)} must contain at least two increasing values")
+    if resampling not in (1, 2):
+        raise ValueError(f"{resampling=} must be 1 (nearest neighbour) or 2 (flux preserving)")
     slicenum_to_process = slicenum_list_from_slice_lists(slicenum_list, sliceid_list)
 
     # Read the arc image
@@ -860,6 +928,14 @@ def compute_fmap_from_traces_arc(
                 f"{fmap_fit['npoints']} points (rms x: {fmap_fit['rms_x']:.3f} pix, rms y: {fmap_fit['rms_y']:.3f} pix)"
             )
 
+    # Rectify the slices with their 2D polynomial transformations
+    rectified_image = rectify_slices(arc_data, list_fmap_all_slices, resampling)
+    nrectified = sum(fmap_fit is not None for fmap_fit in list_fmap_all_slices)
+    logger.info(
+        f"{nrectified} slices rectified (resampling={resampling}) into an image with "
+        f"{rectified_image.shape[0]} rows and {rectified_image.shape[1]} columns"
+    )
+
     # Plot the arc image and overplot the slice boundaries
     title = f"Image: {Path(arc_image).name}"
     title += f"\nSlice trace polynomials: {Path(traces_file).name}"
@@ -902,6 +978,48 @@ def compute_fmap_from_traces_arc(
 
     interactive_image_display(fig, ax, arc_data, vmin, vmax)
 
+    # Display the rectified image (after closing the previous window)
+    if nrectified > 0:
+        title = f"Rectified image: {Path(arc_image).name}"
+        title += f"\n2D polynomial order: {order_fmap}, resampling: {resampling}"
+        if vlim is not None:
+            vmin_rect, vmax_rect = vlim
+        else:
+            vmin_rect, vmax_rect = ZScaleInterval().get_limits(rectified_image[np.isfinite(rectified_image)])
+        fig, ax = plt.subplots(figsize=(10, 8))
+        tea.imshow(
+            fig,
+            ax,
+            rectified_image,
+            vmin=vmin_rect,
+            vmax=vmax_rect,
+            aspect="auto",
+            title=title,
+        )
+        ax.set_xlim(xlim)  # same horizontal axis (0-based) as the detector image
+        ax.set_ylim(-0.5, rectified_image.shape[0] - 0.5)
+        # Slice limits (pixel edges, 0-based) and slice labels
+        for islice in range(FRIDA_NSLICES + 1):
+            ax.axhline(islice * nifu - 0.5, color="white", linestyle="--", linewidth=0.5)
+        if show_sliceid:
+            # Same labels as in plot_fitted_boundary_polynomials, at the centre of each slice
+            for islice in range(FRIDA_NSLICES):
+                ax.text(
+                    (xlim[0] + xlim[1]) / 2,
+                    (islice + 0.5) * nifu - 0.5,
+                    f"id#{sliceid_from_sliceindex(islice)}",
+                    color="white",
+                    fontsize=10,
+                    ha="center",
+                    va="center",
+                    fontweight="bold",
+                    alpha=1.0,
+                    bbox=dict(facecolor="black", alpha=0.3, edgecolor="black", boxstyle="round,pad=0.5"),
+                )
+        interactive_image_display(fig, ax, rectified_image, vmin_rect, vmax_rect)
+
+    return rectified_image
+
 
 def main(args=None):
 
@@ -940,10 +1058,23 @@ def main(args=None):
     )
     parser.add_argument(
         "--trace-positions",
-        help="Position of each trace within the slice in units of the trace spacing " "(default: 0 1 2 3 4 6)",
+        help="Position of each trace within the slice in units of the trace spacing (default: 0 1 2 3 4 6)",
         type=float,
         nargs="+",
         default=[0, 1, 2, 3, 4, 6],
+    )
+    parser.add_argument(
+        "--resampling",
+        help="Resampling method to rectify the slices: 1 = nearest neighbour, 2 = flux preserving (default: 2)",
+        type=int,
+        default=2,
+        choices=[1, 2],
+    )
+    parser.add_argument(
+        "--output-rectified",
+        help="Output FITS file name to save the rectified arc image (default: None)",
+        type=str,
+        default=None,
     )
     parser.add_argument(
         "--slicenum-list",
@@ -999,7 +1130,7 @@ def main(args=None):
 
     # Compute the mapping from slice traces and an arc image
     logger.info("Computing mapping from slice traces and arc image...")
-    compute_fmap_from_traces_arc(
+    rectified_image = compute_fmap_from_traces_arc(
         arc_image=args.arc_image,
         arc_lines=args.arc_lines,
         traces_file=args.traces,
@@ -1011,9 +1142,30 @@ def main(args=None):
         deg=args.deg,
         order_fmap=args.order_fmap,
         trace_positions=args.trace_positions,
+        resampling=args.resampling,
         slicenum_list=args.slicenum_list,
         sliceid_list=args.sliceid_list,
     )
+
+    # Save the rectified arc image to a FITS file if an output filename is provided
+    if args.output_rectified is not None:
+        hdu = fits.PrimaryHDU(rectified_image.astype(np.float32))
+        hdr = hdu.header
+        hdr["KEYCODE"] = ("RECTIFIED_SLICES", "Rectified slices (fmap_from_traces_arc)")
+        hdr["IMAGE"] = (Path(args.arc_image).name, "Input arc image")
+        hdr["ARCLINES"] = (Path(args.arc_lines).name, "Arc lines file")
+        hdr["TRACES"] = (Path(args.traces).name, "Traces file")
+        hdr["VOFFSET"] = (" ".join(str(value) for value in args.voffset), "[pix] Vertical offset")
+        hdr["DEG"] = (args.deg, "Degree of the arc line polynomials")
+        hdr["ORDFMAP"] = (args.order_fmap, "Order of the 2D polynomial transformation")
+        hdr["RESAMPL"] = (args.resampling, "1: nearest neighbour, 2: flux preserving")
+        hdr["NIFU"] = (FRIDA_NAXIS1_IFU.value, "Number of rows per slice")
+        hdr["UUID"] = (str(uuid.uuid4()), "Unique identifier of this run")
+        hdr["COMMENT"] = "Slices stacked along NAXIS2 in the order of the slice number:"
+        hdr["COMMENT"] = "slice number n occupies the rows (n-1)*NIFU+1 to n*NIFU (1-based)."
+        hdr["COMMENT"] = "The rows of the slices not rectified are NaN."
+        hdu.writeto(args.output_rectified, overwrite=True)
+        logger.info(f"Rectified arc image saved to FITS file: {args.output_rectified}")
 
     # Display goodbye message and save console if recording is enabled
     myscript.goodbye_message_and_save_console()

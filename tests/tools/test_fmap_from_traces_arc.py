@@ -15,6 +15,7 @@ import numpy as np
 from numpy.polynomial import Polynomial
 import pytest
 
+from fridadrp.core import FRIDA_NAXIS1_HAWAII
 from fridadrp.core import FRIDA_NAXIS1_IFU
 from fridadrp.core import FRIDA_NSLICES
 from fridadrp.tools.fmap_from_traces_arc import compute_fmap_from_traces_arc
@@ -28,6 +29,7 @@ from fridadrp.tools.fmap_from_traces_arc import plot_fmap_prediction
 from fridadrp.tools.fmap_from_traces_arc import plot_reference_points
 from fridadrp.tools.fmap_from_traces_arc import rectified_x_of_arc_lines
 from fridadrp.tools.fmap_from_traces_arc import rectified_y_of_curves
+from fridadrp.tools.fmap_from_traces_arc import rectify_slices
 
 
 def test_plot_arc_lines():
@@ -113,6 +115,7 @@ def test_plot_arc_line_polynomials():
         ({"order_fmap": 8}, "order_fmap"),
         ({"trace_positions": [0]}, "trace_positions"),
         ({"trace_positions": [0, 2, 1]}, "trace_positions"),
+        ({"resampling": 3}, "resampling"),
     ],
 )
 def test_compute_fmap_from_traces_arc_invalid_parameters(kwargs, match):
@@ -343,3 +346,38 @@ def test_plot_fmap_prediction():
     assert all(line.get_linestyle() == "--" for line in list_lines[1:])
     # Nothing to plot
     assert plot_fmap_prediction(Figure().subplots(), [None, None]) == []
+
+
+def _linear_fmap_fit(yoffset, yscale):
+    """Order-1 transformation x_orig = x_rect, y_orig = yoffset + yscale * y_rect."""
+    return dict(order=1, aij=np.array([0.0, 1.0, 0.0]), bij=np.array([yoffset, 0.0, yscale]))
+
+
+@pytest.mark.parametrize("resampling", [1, 2])
+def test_rectify_slices_integer_shift(resampling):
+    nifu = FRIDA_NAXIS1_IFU.value
+    naxis1 = FRIDA_NAXIS1_HAWAII.value
+    rng = np.random.default_rng(1234)
+    image2d = rng.uniform(0.0, 100.0, size=(2048, naxis1))
+    list_fmap_fits = [None] * FRIDA_NSLICES
+    list_fmap_fits[2] = _linear_fmap_fit(yoffset=100.0, yscale=1.0)
+    rectified_image = rectify_slices(image2d, list_fmap_fits, resampling=resampling)
+    assert rectified_image.shape == (nifu * FRIDA_NSLICES, naxis1)
+    # The rows of slice index 2 are the detector rows 100 to 100 + nifu - 1
+    rows = slice(2 * nifu, 3 * nifu)
+    assert np.allclose(rectified_image[rows, :], image2d[100 : 100 + nifu, :])
+    # The other slices are NaN
+    mask = np.ones(rectified_image.shape[0], dtype=bool)
+    mask[rows] = False
+    assert np.all(np.isnan(rectified_image[mask, :]))
+
+
+def test_rectify_slices_flux_conservation():
+    # Constant image and a slice compressed by a factor 0.8 along NAXIS2: with the flux
+    # preserving resampling each rectified pixel collects the signal of 0.8 detector pixels
+    nifu = FRIDA_NAXIS1_IFU.value
+    image2d = np.full((2048, FRIDA_NAXIS1_HAWAII.value), 10.0)
+    list_fmap_fits = [None] * FRIDA_NSLICES
+    list_fmap_fits[0] = _linear_fmap_fit(yoffset=500.0, yscale=0.8)
+    rectified_image = rectify_slices(image2d, list_fmap_fits, resampling=2)
+    assert np.allclose(rectified_image[:nifu, :], 8.0)
