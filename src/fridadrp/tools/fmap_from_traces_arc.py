@@ -1214,10 +1214,9 @@ def main(args=None):
         choices=[1, 2],
     )
     parser.add_argument(
-        "--output-rectified",
-        help="Output FITS file name to save the rectified arc image (default: None)",
-        type=str,
-        default=None,
+        "--save-intermediate-results",
+        help="If set, save intermediate results (default is False)",
+        action="store_true",
     )
     parser.add_argument(
         "--slicenum-list",
@@ -1290,8 +1289,8 @@ def main(args=None):
         sliceid_list=args.sliceid_list,
     )
 
-    # Save the rectified arc image to a FITS file if an output filename is provided
-    if args.output_rectified is not None:
+    # Save the rectified arc image to a FITS file if intermediate results are requested
+    if args.save_intermediate_results:
         hdu = fits.PrimaryHDU(rectified_image.astype(np.float32))
         hdr = hdu.header
         hdr["KEYCODE"] = ("RECTIFIED_SLICES", "Rectified slices (fmap_from_traces_arc)")
@@ -1314,8 +1313,14 @@ def main(args=None):
         hdr_spectra["NIFU"] = (FRIDA_NAXIS1_IFU.value, "Number of rows per slice")
         hdr_spectra["COMMENT"] = "Median spectrum of the central rows of each slice of the"
         hdr_spectra["COMMENT"] = "rectified image (primary HDU), repeated in all the rows of the slice."
-        fits.HDUList([hdu, hdu_spectra]).writeto(args.output_rectified, overwrite=True)
-        logger.info(f"Rectified arc image and median slice spectra saved to FITS file: {args.output_rectified}")
+        # Output file name: name of the arc image with the suffix "_rectified1" before ".fits"
+        # (appended to the full name if it does not end with ".fits")
+        arc_image_name = Path(args.arc_image).name
+        if arc_image_name.endswith(".fits"):
+            arc_image_name = arc_image_name[: -len(".fits")]
+        output_rectified = Path(args.output_dir) / f"{arc_image_name}_rectified1.fits"
+        fits.HDUList([hdu, hdu_spectra]).writeto(output_rectified, overwrite=True)
+        logger.info(f"Rectified arc image and median slice spectra saved to FITS file: {output_rectified}")
 
     # Display goodbye message and save console if recording is enabled
     myscript.goodbye_message_and_save_console()
