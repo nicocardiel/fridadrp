@@ -13,13 +13,17 @@ This module must not import from other modules of `fridadrp.core`, since
 those modules import their constants from here (importing them here would
 create a circular import). All the constants are re-exported by
 `fridadrp.core`.
+
+Important: Every new constant must be imported in
+`fridadrp/core/__init__.py` and added to its `__all__` list so that
+it can be imported directly from `fridadrp.core`.
 """
 
 from astropy.units import Quantity
 import astropy.units as u
 import numpy as np
 
-# use Quantity(...) to define integer parameters
+# use Quantity(..., dtype=int) to define integer parameters
 # (otherwise integers are converted to float by default)
 FRIDA_NAXIS1_HAWAII = Quantity(value=2048, unit=u.pix, dtype=int)  # dispersion direction
 FRIDA_NAXIS2_HAWAII = Quantity(value=2048, unit=u.pix, dtype=int)  # spatial direction (slices)
@@ -36,10 +40,16 @@ FRIDA_NAXIS2_HAWAII_LAST_USEFUL_PIXEL = Quantity(
     value=2044, unit=u.pix, dtype=int
 )  # last useful pixel in the spatial direction
 
-FRIDA_NAXIS1_IFU = Quantity(value=64, unit=u.pix, dtype=int)  # parallel to the slices
-FRIDA_NAXIS2_IFU = Quantity(value=60, unit=u.pix, dtype=int)  # perpendicular to the slices
-
 FRIDA_NSLICES = 30
+# number of IFU pixels spanned by the width of each slice (along NAXIS1 of the IFU)
+FRIDA_OVERSAMPLING_SLICE_WIDTH = 2
+
+# IFU size perpendicular to the slices (the slice index increases along this axis;
+# the location within the slice width shifts photons along the dispersion direction
+# of the detector)
+FRIDA_NAXIS1_IFU = Quantity(value=FRIDA_OVERSAMPLING_SLICE_WIDTH * FRIDA_NSLICES, unit=u.pix, dtype=int)
+# IFU size along the slices (number of pixels along each slice)
+FRIDA_NAXIS2_IFU = Quantity(value=64, unit=u.pix, dtype=int)
 
 FRIDA_DEFAULT_WAVELENGTH_UNIT = u.m
 

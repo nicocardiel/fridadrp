@@ -22,6 +22,7 @@ from fridadrp.core.constants import FRIDA_NAXIS2_HAWAII_FIRST_USEFUL_PIXEL
 from fridadrp.core.constants import FRIDA_NAXIS2_HAWAII_LAST_USEFUL_PIXEL
 from fridadrp.core.constants import FRIDA_NAXIS1_IFU
 from fridadrp.core.constants import FRIDA_NAXIS2_IFU
+from fridadrp.core.constants import FRIDA_OVERSAMPLING_SLICE_WIDTH
 from fridadrp.core.constants import FRIDA_NSLICES
 from fridadrp.core.constants import FRIDA_DEFAULT_WAVELENGTH_UNIT
 from fridadrp.core.constants import FRIDA_VALID_GRATINGS
@@ -45,6 +46,7 @@ __all__ = [
     "FRIDA_NAXIS1_IFU",
     "FRIDA_NAXIS2_IFU",
     "FRIDA_NSLICES",
+    "FRIDA_OVERSAMPLING_SLICE_WIDTH",
     "FRIDA_DEFAULT_WAVELENGTH_UNIT",
     "FRIDA_VALID_GRATINGS",
     "FRIDA_VALID_SPATIAL_SCALES",

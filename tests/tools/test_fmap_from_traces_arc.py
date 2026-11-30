@@ -16,7 +16,7 @@ from numpy.polynomial import Polynomial
 import pytest
 
 from fridadrp.core import FRIDA_NAXIS1_HAWAII
-from fridadrp.core import FRIDA_NAXIS1_IFU
+from fridadrp.core import FRIDA_NAXIS2_IFU
 from fridadrp.core import FRIDA_NSLICES
 from fridadrp.tools.fmap_from_traces_arc import compute_fmap_from_traces_arc
 from fridadrp.tools.fmap_from_traces_arc import compute_reference_points
@@ -269,7 +269,7 @@ def test_fit_trace_positions_wrong_number_of_traces():
 def test_rectified_y_of_curves():
     alpha, delta = 0.12, 0.125
     y_rect = rectified_y_of_curves(alpha, delta, TRACE_POSITIONS)
-    nifu = FRIDA_NAXIS1_IFU.value
+    nifu = FRIDA_NAXIS2_IFU.value
     # Boundaries at the outer edges of the rectified slice (0-based array indices)
     assert y_rect[0] == -0.5 and y_rect[-1] == nifu - 0.5
     assert np.allclose(y_rect[1:-1], -0.5 + nifu * (alpha + delta * np.array(TRACE_POSITIONS)))
@@ -357,7 +357,7 @@ def _linear_fmap_fit(yoffset, yscale):
 
 @pytest.mark.parametrize("resampling", [1, 2])
 def test_rectify_slices_integer_shift(resampling):
-    nifu = FRIDA_NAXIS1_IFU.value
+    nifu = FRIDA_NAXIS2_IFU.value
     naxis1 = FRIDA_NAXIS1_HAWAII.value
     rng = np.random.default_rng(1234)
     image2d = rng.uniform(0.0, 100.0, size=(2048, naxis1))
@@ -377,7 +377,7 @@ def test_rectify_slices_integer_shift(resampling):
 def test_rectify_slices_flux_conservation():
     # Constant image and a slice compressed by a factor 0.8 along NAXIS2: with the flux
     # preserving resampling each rectified pixel collects the signal of 0.8 detector pixels
-    nifu = FRIDA_NAXIS1_IFU.value
+    nifu = FRIDA_NAXIS2_IFU.value
     image2d = np.full((2048, FRIDA_NAXIS1_HAWAII.value), 10.0)
     list_fmap_fits = [None] * FRIDA_NSLICES
     list_fmap_fits[0] = _linear_fmap_fit(yoffset=500.0, yscale=0.8)
@@ -386,7 +386,7 @@ def test_rectify_slices_flux_conservation():
 
 
 def test_extract_slice_spectra():
-    nifu = FRIDA_NAXIS1_IFU.value
+    nifu = FRIDA_NAXIS2_IFU.value
     naxis1 = FRIDA_NAXIS1_HAWAII.value
     spectrum = np.linspace(1.0, 2.0, naxis1)
     rectified_image = np.full((nifu * FRIDA_NSLICES, naxis1), np.nan)
@@ -416,13 +416,13 @@ def test_extract_slice_spectra():
 )
 def test_extract_slice_spectra_invalid(shape, fraction, match):
     if shape is None:
-        shape = (FRIDA_NAXIS1_IFU.value * FRIDA_NSLICES, FRIDA_NAXIS1_HAWAII.value)
+        shape = (FRIDA_NAXIS2_IFU.value * FRIDA_NSLICES, FRIDA_NAXIS1_HAWAII.value)
     with pytest.raises(ValueError, match=match):
         extract_slice_spectra(np.zeros(shape), fraction=fraction)
 
 
 def test_expand_slice_spectra():
-    nifu = FRIDA_NAXIS1_IFU.value
+    nifu = FRIDA_NAXIS2_IFU.value
     naxis1 = FRIDA_NAXIS1_HAWAII.value
     slice_spectra = np.arange(FRIDA_NSLICES * naxis1, dtype=float).reshape(FRIDA_NSLICES, naxis1)
     slice_spectra[7] = np.nan

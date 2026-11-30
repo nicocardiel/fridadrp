@@ -33,7 +33,7 @@ from numina.tools.initialize_script_with_args import NuminaScriptDefinition
 from fridadrp.core import FRIDA_NAXIS1_HAWAII
 from fridadrp.core import FRIDA_NAXIS1_HAWAII_FIRST_USEFUL_PIXEL
 from fridadrp.core import FRIDA_NAXIS1_HAWAII_LAST_USEFUL_PIXEL
-from fridadrp.core import FRIDA_NAXIS1_IFU
+from fridadrp.core import FRIDA_NAXIS2_IFU
 from fridadrp.core import FRIDA_NAXIS2_HAWAII
 from fridadrp.core import FRIDA_NSLICES
 from fridadrp.core import sliceid_from_sliceindex
@@ -448,11 +448,11 @@ def fit_trace_positions(list_poly_left, list_poly_right, list_poly_traces_all_sl
 def rectified_y_of_curves(alpha, delta, trace_positions):
     """Rectified vertical coordinate of the slice boundaries and traces
 
-    Each slice is rectified to exactly FRIDA_NAXIS1_IFU pixels along the
+    Each slice is rectified to exactly FRIDA_NAXIS2_IFU pixels along the
     vertical direction, using 0-based array indices: the left boundary
     corresponds to the lower edge of the first pixel (-0.5) and the
     right boundary to the upper edge of the last pixel
-    (FRIDA_NAXIS1_IFU - 0.5).
+    (FRIDA_NAXIS2_IFU - 0.5).
 
     Parameters
     ----------
@@ -471,7 +471,7 @@ def rectified_y_of_curves(alpha, delta, trace_positions):
         indexed by the curve_index of compute_reference_points (0 = left
         boundary, 1 to N = traces, N + 1 = right boundary).
     """
-    nifu = FRIDA_NAXIS1_IFU.value
+    nifu = FRIDA_NAXIS2_IFU.value
     fractions = np.concatenate([[0.0], alpha + delta * np.asarray(trace_positions, dtype=float), [1.0]])
     return -0.5 + nifu * fractions
 
@@ -636,7 +636,7 @@ def plot_fmap_prediction(ax, list_fmap_fits, color="magenta", marker="x", marker
     list_lines.append(line)
 
     # Predicted grid (0-based array indices in the rectified slice)
-    y_rect_full = np.linspace(-0.5, FRIDA_NAXIS1_IFU.value - 0.5, 50)
+    y_rect_full = np.linspace(-0.5, FRIDA_NAXIS2_IFU.value - 0.5, 50)
     x_rect_full = np.linspace(-0.5, FRIDA_NAXIS1_HAWAII.value - 0.5, 200)
     for fmap_fit in list_fits:
         order, aij, bij = fmap_fit["order"], fmap_fit["aij"], fmap_fit["bij"]
@@ -655,10 +655,10 @@ def rectify_slices(image2d, list_fmap_fits, resampling=2):
     """Rectify the slices with their 2D polynomial transformations
 
     Each slice with a fitted transformation is rectified with
-    numina.array.distortion.rectify2d to FRIDA_NAXIS1_IFU rows and
+    numina.array.distortion.rectify2d to FRIDA_NAXIS2_IFU rows and
     FRIDA_NAXIS1_HAWAII columns, and stored in the output image in the
     order of the slice number (slice index islice occupies the rows
-    islice * FRIDA_NAXIS1_IFU to (islice + 1) * FRIDA_NAXIS1_IFU - 1,
+    islice * FRIDA_NAXIS2_IFU to (islice + 1) * FRIDA_NAXIS2_IFU - 1,
     0-based). The first row of each slice corresponds to its left (lower)
     boundary. The transformations use 0-based array indices in both the
     rectified slice and the detector, which is the convention expected
@@ -680,10 +680,10 @@ def rectify_slices(image2d, list_fmap_fits, resampling=2):
     Returns
     -------
     rectified_image : numpy.ndarray
-        Rectified image, with shape (FRIDA_NAXIS1_IFU * FRIDA_NSLICES,
+        Rectified image, with shape (FRIDA_NAXIS2_IFU * FRIDA_NSLICES,
         FRIDA_NAXIS1_HAWAII).
     """
-    nifu = FRIDA_NAXIS1_IFU.value
+    nifu = FRIDA_NAXIS2_IFU.value
     naxis1 = FRIDA_NAXIS1_HAWAII.value
     rectified_image = np.full((nifu * FRIDA_NSLICES, naxis1), np.nan)
     image2d = np.asarray(image2d, dtype=float)  # rectify2d requires float64 data
@@ -707,15 +707,15 @@ def extract_slice_spectra(rectified_image, fraction=0.5):
     The spectrum of each slice is the median, column by column, of the
     central rows of the slice in the rectified image, which helps to
     remove defective pixels. The central rows are the
-    round(fraction * FRIDA_NAXIS1_IFU) rows centred within the
-    FRIDA_NAXIS1_IFU rows of the slice (for FRIDA_NAXIS1_IFU = 64 and
+    round(fraction * FRIDA_NAXIS2_IFU) rows centred within the
+    FRIDA_NAXIS2_IFU rows of the slice (for FRIDA_NAXIS2_IFU = 64 and
     fraction = 0.5, the rows 16 to 47 of each slice, 0-based).
 
     Parameters
     ----------
     rectified_image : numpy.ndarray
         Rectified image, as returned by rectify_slices, with shape
-        (FRIDA_NAXIS1_IFU * FRIDA_NSLICES, FRIDA_NAXIS1_HAWAII).
+        (FRIDA_NAXIS2_IFU * FRIDA_NSLICES, FRIDA_NAXIS1_HAWAII).
     fraction : float, optional
         Fraction of the rows of each slice employed (default: 0.5).
 
@@ -734,7 +734,7 @@ def extract_slice_spectra(rectified_image, fraction=0.5):
         If the shape of rectified_image is not the expected one, or if
         fraction is not in the interval (0, 1].
     """
-    nifu = FRIDA_NAXIS1_IFU.value
+    nifu = FRIDA_NAXIS2_IFU.value
     naxis1 = FRIDA_NAXIS1_HAWAII.value
     rectified_image = np.asarray(rectified_image, dtype=float)
     if rectified_image.shape != (nifu * FRIDA_NSLICES, naxis1):
@@ -781,7 +781,7 @@ def compute_fmap_from_traces_arc(
     For each selected slice, a 2D polynomial transformation (computed
     with numina.array.distortion.compute_distortion) maps the rectified
     slice, with FRIDA_NAXIS1_HAWAII pixels along the horizontal direction
-    and FRIDA_NAXIS1_IFU pixels along the vertical direction, to the
+    and FRIDA_NAXIS2_IFU pixels along the vertical direction, to the
     detector. The reference points are the intersections of the arc lines
     with the slice boundaries and traces: each arc line is mapped to a
     vertical line in the rectified slice (located at the position of its
@@ -839,7 +839,7 @@ def compute_fmap_from_traces_arc(
     Returns
     -------
     rectified_image : numpy.ndarray
-        Rectified arc image, with shape (FRIDA_NAXIS1_IFU * FRIDA_NSLICES,
+        Rectified arc image, with shape (FRIDA_NAXIS2_IFU * FRIDA_NSLICES,
         FRIDA_NAXIS1_HAWAII), with the slices in the order of the slice
         number. The rows of the slices not rectified are NaN.
     slice_spectra : numpy.ndarray
@@ -906,7 +906,7 @@ def compute_fmap_from_traces_arc(
     # Average relative position of the traces within the slices, and rectified vertical
     # coordinate (0-based array index) of the boundaries and traces in every slice
     trace_fit = fit_trace_positions(list_poly_left, list_poly_right, list_poly_traces_all_slices, trace_positions)
-    nifu = FRIDA_NAXIS1_IFU.value
+    nifu = FRIDA_NAXIS2_IFU.value
     logger.info(
         f"Relative trace positions fitted in {trace_fit['nslices']} slices (fractions of the slice width; "
         f"rectified pixels with {nifu} pixels per slice):\n"
@@ -1132,7 +1132,7 @@ def compute_fmap_from_traces_arc(
 def expand_slice_spectra(slice_spectra):
     """Build an image with the layout of the rectified image from the slice spectra
 
-    Each slice spectrum is repeated in the FRIDA_NAXIS1_IFU rows of its
+    Each slice spectrum is repeated in the FRIDA_NAXIS2_IFU rows of its
     slice, so that the result can be compared pixel by pixel with the
     rectified image.
 
@@ -1145,9 +1145,9 @@ def expand_slice_spectra(slice_spectra):
     Returns
     -------
     image_spectra : numpy.ndarray
-        Image with shape (FRIDA_NAXIS1_IFU * FRIDA_NSLICES,
-        FRIDA_NAXIS1_HAWAII), where the rows islice * FRIDA_NAXIS1_IFU to
-        (islice + 1) * FRIDA_NAXIS1_IFU - 1 (0-based) contain the spectrum
+        Image with shape (FRIDA_NAXIS2_IFU * FRIDA_NSLICES,
+        FRIDA_NAXIS1_HAWAII), where the rows islice * FRIDA_NAXIS2_IFU to
+        (islice + 1) * FRIDA_NAXIS2_IFU - 1 (0-based) contain the spectrum
         of the slice index islice.
 
     Raises
@@ -1161,7 +1161,7 @@ def expand_slice_spectra(slice_spectra):
         raise ValueError(
             f"Unexpected shape of slice_spectra: {slice_spectra.shape}. Expected value is {expected_shape}."
         )
-    return np.repeat(slice_spectra, FRIDA_NAXIS1_IFU.value, axis=0)
+    return np.repeat(slice_spectra, FRIDA_NAXIS2_IFU.value, axis=0)
 
 
 def main(args=None):
@@ -1301,7 +1301,7 @@ def main(args=None):
         hdr["DEG"] = (args.deg, "Degree of the arc line polynomials")
         hdr["ORDFMAP"] = (args.order_fmap, "Order of the 2D polynomial transformation")
         hdr["RESAMPL"] = (args.resampling, "1: nearest neighbour, 2: flux preserving")
-        hdr["NIFU"] = (FRIDA_NAXIS1_IFU.value, "Number of rows per slice")
+        hdr["NIFU"] = (FRIDA_NAXIS2_IFU.value, "Number of rows per slice")
         hdr["UUID"] = (str(uuid.uuid4()), "Unique identifier of this run")
         hdr["COMMENT"] = "Slices stacked along NAXIS2 in the order of the slice number:"
         hdr["COMMENT"] = "slice number n occupies the rows (n-1)*NIFU+1 to n*NIFU (1-based)."
@@ -1310,7 +1310,7 @@ def main(args=None):
         hdu_spectra = fits.ImageHDU(expand_slice_spectra(slice_spectra).astype(np.float32), name="MEDSPEC")
         hdr_spectra = hdu_spectra.header
         hdr_spectra["FRACROWS"] = (FRACTION_ROWS_SLICE_SPECTRA, "Fraction of central rows employed")
-        hdr_spectra["NIFU"] = (FRIDA_NAXIS1_IFU.value, "Number of rows per slice")
+        hdr_spectra["NIFU"] = (FRIDA_NAXIS2_IFU.value, "Number of rows per slice")
         hdr_spectra["COMMENT"] = "Median spectrum of the central rows of each slice of the"
         hdr_spectra["COMMENT"] = "rectified image (primary HDU), repeated in all the rows of the slice."
         # Output file name: name of the arc image with the suffix "_rectified1" before ".fits"

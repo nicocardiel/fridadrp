@@ -35,6 +35,7 @@ from fridadrp.core import FRIDA_NAXIS1_IFU
 from fridadrp.core import FRIDA_NAXIS2_IFU
 from fridadrp.core import FRIDA_SPATIAL_SCALE
 from fridadrp.core import FRIDA_NSLICES
+from fridadrp.core import FRIDA_OVERSAMPLING_SLICE_WIDTH
 
 
 class Test1Recipe(BaseRecipe):
@@ -217,7 +218,7 @@ class Test2Recipe(BaseRecipe):
         image2d_rss_method1 = compute_image2d_rss_from_detector_method1(
             image2d_detector_method0=result,
             naxis1_detector=FRIDA_NAXIS1_HAWAII,
-            naxis1_ifu=FRIDA_NAXIS1_IFU,
+            naxis2_ifu=FRIDA_NAXIS2_IFU,
             nslices=FRIDA_NSLICES,
             dict_ifu2detector=dict_ifu2detector,
             wcs3d=wcs3d,
@@ -237,9 +238,10 @@ class Test2Recipe(BaseRecipe):
         image3d_ifu_method1 = compute_image3d_ifu_from_rss_method1(
             image2d_rss_method1=image2d_rss_method1,
             naxis1_detector=FRIDA_NAXIS1_HAWAII,
-            naxis2_ifu=FRIDA_NAXIS2_IFU,
             naxis1_ifu=FRIDA_NAXIS1_IFU,
+            naxis2_ifu=FRIDA_NAXIS2_IFU,
             nslices=FRIDA_NSLICES,
+            noversampling_slice_width=FRIDA_OVERSAMPLING_SLICE_WIDTH,
             logger=self.logger,
         )
         # TODO: rethink what information to store in this header

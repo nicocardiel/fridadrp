@@ -35,6 +35,7 @@ from fridadrp.core import FRIDA_NAXIS2_HAWAII
 from fridadrp.core import FRIDA_NAXIS1_IFU
 from fridadrp.core import FRIDA_NAXIS2_IFU
 from fridadrp.core import FRIDA_NSLICES
+from fridadrp.core import FRIDA_OVERSAMPLING_SLICE_WIDTH
 from fridadrp.core import FRIDA_VALID_GRATINGS
 from fridadrp.core import FRIDA_VALID_SPATIAL_SCALES
 from fridadrp.core import FRIDA_SPATIAL_SCALE
@@ -302,6 +303,7 @@ def main(args=None):
         naxis1_detector=FRIDA_NAXIS1_HAWAII,
         naxis2_detector=FRIDA_NAXIS2_HAWAII,
         nslices=FRIDA_NSLICES,
+        noversampling_slice_width=FRIDA_OVERSAMPLING_SLICE_WIDTH,
         noversampling_whitelight=noversampling_whitelight,
         scene_fname=scene,
         flux_factor=flux_factor,
